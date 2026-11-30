@@ -52,8 +52,9 @@ type server struct {
 	extensions     []Extension
 	topologySet    bool
 
-	stopping chan struct{}
-	closes   []chan bool
+	stopping  chan struct{}
+	closeOnce sync.Once
+	closes    []chan bool
 }
 
 // Options represent all the options supported by the server.
@@ -84,24 +85,26 @@ func NewServer(b *Broker, serviceName string, options Options) (Server, error) {
 	return s, nil
 }
 
-func (s *server) setupTopology(conn brokerConnection) error {
-	s.m.Lock()
-	defer s.m.Unlock()
-	select {
-	case <-s.stopping:
+func (s *server) setupTopology(conn brokerConnection) (err error) {
+	if s.isStopping() {
 		return amqp.ErrClosed
-	default:
 	}
-
-	var err error
-	s.channel, err = conn.Channel()
-
+	ch, err := conn.Channel()
 	if err != nil {
 		return err
 	}
+	// Until the topology is published, this attempt owns the channel.
+	defer func() {
+		if err != nil {
+			ch.Close()
+		}
+	}()
 
+	if s.isStopping() {
+		return amqp.ErrClosed
+	}
 	// create the response queue
-	_, err = s.channel.QueueDeclare(
+	_, err = ch.QueueDeclare(
 		s.serviceName, // name
 		true,          // durable
 		false,         // delete when usused
@@ -111,11 +114,13 @@ func (s *server) setupTopology(conn brokerConnection) error {
 	)
 
 	if err != nil {
-		s.channel.Close()
 		return err
 	}
+	if s.isStopping() {
+		return amqp.ErrClosed
+	}
 
-	s.requestChannel, err = s.channel.Consume(
+	requests, err := ch.Consume(
 		s.serviceName, // queue
 		"",            // consumer
 		s.autoAck,     // auto-ack
@@ -126,13 +131,27 @@ func (s *server) setupTopology(conn brokerConnection) error {
 	)
 
 	if err != nil {
-		s.channel.Close()
 		return err
 	}
-
+	s.m.Lock()
+	defer s.m.Unlock()
+	if s.isStopping() {
+		return amqp.ErrClosed
+	}
+	s.channel = ch
+	s.requestChannel = requests
 	s.topologySet = true
 
 	return nil
+}
+
+func (s *server) isStopping() bool {
+	select {
+	case <-s.stopping:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *server) serve(failAfter time.Duration) {
@@ -140,20 +159,13 @@ func (s *server) serve(failAfter time.Duration) {
 	var backoff <-chan time.Time
 	var retry topologyRetry
 	failFast := func() {
-		select {
-		case <-s.stopping:
-		default:
+		if !s.isStopping() {
 			log.Fatalf("[PORTHOS] Topology unavailable for %s; exiting", failAfter)
 		}
 	}
 
 serving:
-	for {
-		select {
-		case <-s.stopping:
-			break serving
-		default:
-		}
+	for !s.isStopping() {
 		conn, connected := s.broker.currentConnection()
 		if !connected || backoff != nil {
 			select {
@@ -168,18 +180,16 @@ serving:
 		}
 
 		if !s.topologySet {
+			delay := retry.nextDelay(failAfter, failFast)
 			err := s.setupTopology(conn)
 			if err == nil {
 				retry.reset()
 				continue
 			}
-			select {
-			case <-s.stopping:
+			if s.isStopping() {
 				break serving
-			default:
 			}
 
-			delay := retry.nextDelay(failAfter, failFast)
 			s.broker.discardClosedConnection(conn, err)
 			log.Printf("[PORTHOS] Topology setup failed, retrying in %s: %v", delay, err)
 			backoff = time.After(delay)
@@ -348,16 +358,15 @@ func (s *server) ListenAndServe() {
 }
 
 func (s *server) Close() {
-	s.m.Lock()
-	defer s.m.Unlock()
-	select {
-	case <-s.stopping:
-	default:
+	s.closeOnce.Do(func() {
+		s.m.Lock()
 		close(s.stopping)
-	}
-	if s.channel != nil {
-		s.channel.Close()
-	}
+		ch := s.channel
+		s.m.Unlock()
+		if ch != nil {
+			ch.Close()
+		}
+	})
 }
 
 func (s *server) Shutdown() {

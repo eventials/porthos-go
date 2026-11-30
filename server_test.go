@@ -17,9 +17,15 @@ type failingAMQPConnection struct {
 	err       error
 	closed    chan struct{}
 	closeOnce sync.Once
+	opening   chan struct{}
+	resume    chan struct{}
 }
 
 func (c *failingAMQPConnection) Channel() (*amqp.Channel, error) {
+	if c.opening != nil {
+		c.opening <- struct{}{}
+		<-c.resume
+	}
 	return nil, c.err
 }
 
@@ -103,17 +109,20 @@ func TestTopologyDiscardClosedConnection(t *testing.T) {
 func TestTopologyDeadline(t *testing.T) {
 	const child = "PORTHOS_TEST_TOPOLOGY_DEADLINE"
 	mode := os.Getenv(child)
-	if mode == "closed" || mode == "precondition" {
+	if mode == "closed" || mode == "precondition" || mode == "blocked" {
 		conn := &failingAMQPConnection{err: amqp.ErrClosed, closed: make(chan struct{})}
-		if mode == "precondition" {
+		switch mode {
+		case "precondition":
 			conn.err = &amqp.Error{Code: 406}
+		case "blocked":
+			conn.opening = make(chan struct{}, 1)
 		}
 		s := &server{broker: &Broker{connection: conn, connected: true}, stopping: make(chan struct{})}
 		s.serve(2 * time.Second)
 		return
 	}
 
-	for mode, wantAttempts := range map[string]int{"closed": 1, "precondition": 2} {
+	for mode, wantAttempts := range map[string]int{"closed": 1, "precondition": 2, "blocked": 0} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -154,4 +163,46 @@ func TestTopologyRecoveryShutdown(t *testing.T) {
 	}
 	s.Shutdown()
 	<-done
+}
+
+func TestShutdownSignalsDuringTopologySetup(t *testing.T) {
+	conn := &failingAMQPConnection{
+		err: amqp.ErrClosed, closed: make(chan struct{}),
+		opening: make(chan struct{}, 1), resume: make(chan struct{}),
+	}
+	b := &Broker{connection: conn, connected: true, stopping: make(chan struct{})}
+	defer b.Close()
+	s := &server{broker: b, stopping: make(chan struct{})}
+	go s.ListenAndServe()
+	select {
+	case <-conn.opening:
+	case <-time.After(time.Second):
+		close(conn.resume)
+		t.Fatal("server did not start topology recovery")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		s.Shutdown()
+		close(done)
+	}()
+	select {
+	case <-s.stopping:
+	case <-time.After(time.Second):
+		t.Error("Shutdown could not signal while the AMQP call was pending")
+	}
+	select {
+	case <-done:
+		t.Error("Shutdown returned before the pending setup finished")
+	default:
+	}
+	close(conn.resume)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Shutdown did not finish after the AMQP call returned")
+	}
+	if !b.IsConnected() {
+		t.Fatal("stopping the server disconnected the shared broker")
+	}
 }
